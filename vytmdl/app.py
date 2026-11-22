@@ -1,0 +1,351 @@
+# /// script
+# requires-python = ">=3.15"
+# dependencies = ["mutagen>=1.48.1", "rich>=15.0.0", "typer>=0.29.2", "yt-dlp>=2026.10.26"]
+# ///
+
+import base64
+import logging
+import shutil
+import subprocess
+import tempfile
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Any, cast
+from urllib.parse import urlparse
+
+import typer
+from mutagen import MutagenError
+from mutagen.flac import Picture
+from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    TaskID,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
+from rich.prompt import Confirm
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError, sanitize_filename
+
+app = typer.Typer()
+console = Console(stderr=True, force_terminal=True)
+logger = logging.getLogger(__name__)
+
+
+class AudioFormat(str, Enum):
+    mp3 = "mp3"
+    m4a = "m4a"
+    flac = "flac"
+    opus = "opus"
+    vorbis = "vorbis"
+
+
+class Quality(str, Enum):
+    high = "high"
+    normal = "normal"
+    low = "low"
+
+ALLOWED_HOSTNAMES = {
+    "music.youtube.com",
+    #"www.youtube.com",
+    #"youtube.com",
+    #"youtu.be"
+}
+
+SOURCE_FORMATS = {
+    Quality.high:  "136+bestaudio[ext=webm]/best",
+    Quality.normal: (
+        "best[height<=1080][vcodec!=none][acodec!=none]/"
+        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+    ),
+    Quality.low: (
+        "best[height<=480][vcodec!=none][acodec!=none]/"
+        "bestvideo[height<=480]+bestaudio/best[height<=480]/worst"
+    ),
+}
+
+
+def run_ffmpeg(ffmpeg: str, arguments: list[str], action: str) -> None:
+    try:
+        subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as error:
+        details = error.stderr.strip() or str(error)
+        raise RuntimeError(f"{action} failed: {details}") from error
+
+
+def downloader(
+    url: str,
+    audio_format: AudioFormat,
+    quality: Quality ,
+    source_format: str | None ,
+    output: Path | None,
+    force: bool,
+    debug: bool,
+):
+    parsed_url = urlparse(url)
+
+    if (
+        parsed_url.scheme not in {"http", "https"}
+        or parsed_url.hostname not in ALLOWED_HOSTNAMES
+    ):
+        raise typer.BadParameter("URL must be a YouTube Music link on music.youtube.com.")
+
+    output_dir = output.parent if output is not None else Path("downloads")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        console.print("[bold red]ffmpeg was not found on PATH.[/]")
+        raise typer.Exit(code=1)
+
+    logger.setLevel(logging.DEBUG if debug else logging.INFO)
+
+    logger.addHandler(
+        RichHandler(console=console, show_time=False, show_path=False, markup=True)
+    )
+    logger.propagate = False
+    js_runtime = next(
+        (runtime for runtime in ("deno", "node", "bun") if shutil.which(runtime)),
+        None,
+    )
+    if js_runtime is None:
+        logger.warning(
+            "No supported JavaScript runtime found; YouTube may require Deno or Node.js."
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ytmusic-", dir=output_dir) as temporary_dir:
+            temporary_path = Path(temporary_dir)
+            logger.info("Downloading source audio, video, and metadata.")
+            with Progress(
+                TextColumn("[green bold][DL][reset]     {task.description}"),
+                BarColumn(),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+            ) as progress:
+                tasks: dict[str, TaskID] = {}
+
+                def update_progress(data: dict) -> None:
+                    filename = data.get("filename")
+                    status = data.get("status")
+                    if not filename or status not in {"downloading", "finished"}:
+                        return
+
+                    filename = str(filename)
+                    downloaded = data.get("downloaded_bytes", 0)
+                    total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                    if status == "finished" and not total:
+                        total = downloaded
+
+                    task_id = tasks.get(filename)
+                    if task_id is None:
+                        task_id = progress.add_task(Path(filename).name, total=total)
+                        tasks[filename] = task_id
+
+                    progress.update(task_id, total=total, completed=downloaded)
+
+                options: dict[str, Any] = {
+                    "format": source_format or SOURCE_FORMATS[quality],
+                    "outtmpl": str(temporary_path / "%(title)s.%(ext)s"),
+                    "postprocessors": [{"key": "FFmpegMetadata"}],
+                    "progress_hooks": [update_progress],
+                    "logger": logging,
+                    "quiet": True,
+                    "verbose": debug,
+                    "noplaylist": True,
+                    "playlist_items": "1",
+                    "remote_components": ["ejs:github"],
+                    "js_runtimes": {js_runtime: {}} if js_runtime else {},
+                }
+
+                with YoutubeDL(cast(Any, options)) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            if info.get("_type") == "playlist":
+                raise RuntimeError(
+                    "Playlist URLs are not supported yet; provide a single track URL."
+                )
+
+            source_files = [path for path in temporary_path.iterdir() if path.is_file()]
+            if not source_files:
+                raise RuntimeError("yt-dlp did not produce a media file.")
+            source_path = source_files[0]
+            cover_path = temporary_path / "cover.png"
+            logger.info("Extracting the first video frame as cover art.")
+            run_ffmpeg(
+                ffmpeg,
+                [
+                    "-y",
+                    "-ss",
+                    "0",
+                    "-i",
+                    str(source_path),
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    str(cover_path),
+                ],
+                "Cover extraction",
+            )
+
+            title = sanitize_filename(str(info.get("title") or source_path.stem)).strip() or "audio"
+            extension = "ogg" if audio_format is AudioFormat.vorbis else audio_format.value
+            if output is None:
+                output_path = output_dir / f"{title}.{extension}"
+            elif output.suffix.lower() == f".{extension}":
+                output_path = output
+            elif output.suffix:
+                output_path = output.with_suffix(f".{extension}")
+            else:
+                output_path = output.with_name(f"{output.name}.{extension}")
+            converted_path = temporary_path / f"converted.{extension}"
+
+            audio_codecs = {
+                AudioFormat.mp3: ["-c:a", "libmp3lame", "-b:a", "192k"],
+                AudioFormat.m4a: ["-c:a", "aac", "-b:a", "192k"],
+                AudioFormat.flac: ["-c:a", "flac"],
+                AudioFormat.opus: ["-c:a", "libopus", "-b:a", "160k"],
+                AudioFormat.vorbis: ["-c:a", "libvorbis", "-q:a", "5"],
+            }
+            ffmpeg_embeds_cover = audio_format in {
+                AudioFormat.mp3,
+                AudioFormat.m4a,
+                AudioFormat.flac,
+            }
+            cover_codec = ""
+            conversion_args = ["-n", "-i", str(source_path)]
+            if ffmpeg_embeds_cover:
+                cover_codec = "mjpeg" if audio_format in {AudioFormat.mp3, AudioFormat.m4a} else "copy"
+                conversion_args.extend(
+                    [
+                        "-i",
+                        str(cover_path),
+                        "-map",
+                        "0:a:0",
+                        "-map",
+                        "1:v:0",
+                    ]
+                )
+            else:
+                conversion_args.extend(["-map", "0:a:0"])
+
+            conversion_args.extend(
+                [
+                    "-map_metadata",
+                    "0",
+                    *audio_codecs[audio_format],
+                ]
+            )
+            if ffmpeg_embeds_cover:
+                conversion_args.extend(
+                    [
+                        "-c:v",
+                        cover_codec,
+                        "-disposition:v:0",
+                        "attached_pic",
+                        "-metadata:s:v:0",
+                        "title=Album cover",
+                        "-metadata:s:v:0",
+                        "comment=Cover (front)",
+                    ]
+                )
+            if audio_format is AudioFormat.mp3:
+                conversion_args.extend(["-id3v2_version", "3"])
+            conversion_args.append(str(converted_path))
+
+            logger.info("Converting to %s and embedding metadata and cover art.", audio_format.value.upper())
+            try:
+                run_ffmpeg(ffmpeg, conversion_args, "Audio conversion")
+                if not ffmpeg_embeds_cover:
+                    picture = Picture()
+                    picture.type = 3
+                    picture.mime = "image/png"
+                    picture.desc = "Cover (front)"
+                    picture.data = cover_path.read_bytes()
+                    audio = OggOpus(converted_path) if audio_format is AudioFormat.opus else OggVorbis(converted_path)
+                    audio["metadata_block_picture"] = [
+                        base64.b64encode(picture.write()).decode("ascii")
+                    ]
+                    audio.save()
+            except (MutagenError, OSError) as error:
+                raise RuntimeError(f"Cover embedding failed: {error}") from error
+
+            if output_path.exists():
+                logger.warning("Output file already exists: %s", output_path)
+                if not force and not Confirm.ask(
+                    f"Replace  [yellow]{output_path}[/]?",
+                    console=console,
+                    default=True,
+                ):
+                    console.print("[yellow]Cancelled; the existing file was kept.[/]")
+                    return
+                if force:
+                    logger.warning("Replacing existing output because --force was set.")
+            converted_path.replace(output_path)
+
+        logger.info(
+            f"Download complete: "
+            f"[cyan][link=file://{output_path}]{output_path}[/link][/cyan]"
+        )
+
+    except (DownloadError, RuntimeError) as error:
+        console.print(f"[bold red]Download failed:[/] {error}")
+        raise typer.Exit(code=1) from error\
+
+
+@app.command()
+def vytmdl(
+    url: str = typer.Argument(
+        ...,
+        help="YT Music URL Link."
+    ),
+    audio_format: Annotated[AudioFormat, typer.Option(
+        "--format", "-F", help="Output audio format."
+    )] = AudioFormat.mp3,
+    quality: Annotated[Quality, typer.Option(
+        "--quality",
+        "-Q",
+        help="Presets for source quality.",
+    )] = Quality.high,
+    source_format: str | None = typer.Option(
+        None,
+        "--source-format",
+        "-S",
+        help="Custom yt-dlp source selector, e.g. '248+251'.",
+    ),
+    output: Annotated[Path | None, typer.Option(
+        "--output",
+        "-o",
+        help="Output file path; its extension follows --format.",
+    )] = None,
+    force: bool = typer.Option(
+        False,
+        "--force",
+        "-f",
+        help="Replace an existing output without asking.",
+    ),
+    debug: bool = typer.Option(False, "--debug", help="Show detailed yt-dlp logs."),
+) -> None:
+    """
+    CLI to download YTM audio using yt-dlp. and embed with cover, metadata. like a good audio file.
+    """
+    downloader(url=url, audio_format=audio_format, quality=quality,source_format=source_format,output=output,force=force, debug=debug)
+
+
+def main():
+    app()
+
+if __name__ == "__main__":
+    app()
