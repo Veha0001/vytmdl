@@ -43,6 +43,7 @@ def fetch_track_metadata(url: str) -> dict:
             if artist.get("id")
             else None
         ),
+        "track_thumbbest": track["thumbnail"][-1]["url"],
     }
 
     album_info = track.get("album")
