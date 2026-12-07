@@ -324,9 +324,10 @@ def downloader(
         if songinfo != None:
             metsong: Any = MutagenFILE(output_path, easy=True)
             metsong["title"] = songinfo["title"]
-            if songinfo["track"] or metsong["albumartist"] != None:
+            if (songinfo["track"] or songinfo["albumartist"] or songinfo["year"]) != None:
                 metsong["tracknumber"] = str(songinfo["track"])
                 metsong["albumartist"] = songinfo["album_artist"]
+                metsong["date"] = str(songinfo["year"])
             metsong.save()
 
         logger.info(
