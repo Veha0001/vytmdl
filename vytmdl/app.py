@@ -14,10 +14,12 @@ from typing import Annotated, Any, cast
 from urllib.parse import urlparse
 
 import typer
+from mutagen import File as MutagenFILE
 from mutagen import MutagenError
 from mutagen.flac import Picture
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
+from platformdirs import user_cache_path, user_music_path
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.progress import (
@@ -33,7 +35,13 @@ from rich.prompt import Confirm
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, sanitize_filename
 
-app = typer.Typer()
+from .ytmapi import fetch_track_metadata
+
+app = typer.Typer(
+    context_settings={
+        "help_option_names": ["-h", "--help"],
+    }
+)
 console = Console(stderr=True, force_terminal=True)
 logger = logging.getLogger(__name__)
 
@@ -51,23 +59,17 @@ class Quality(str, Enum):
     normal = "normal"
     low = "low"
 
+
 ALLOWED_HOSTNAMES = {
     "music.youtube.com",
-    #"www.youtube.com",
-    #"youtube.com",
-    #"youtu.be"
+    # "www.youtube.com",
+    # "youtube.com",
+    # "youtu.be"
 }
-
 SOURCE_FORMATS = {
-    Quality.high:  "136+bestaudio[ext=webm]/best",
-    Quality.normal: (
-        "best[height<=1080][vcodec!=none][acodec!=none]/"
-        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
-    ),
-    Quality.low: (
-        "best[height<=480][vcodec!=none][acodec!=none]/"
-        "bestvideo[height<=480]+bestaudio/best[height<=480]/worst"
-    ),
+    Quality.high: "136+bestaudio[ext=webm]/best",
+    Quality.normal: "136+bestaudio[ext=webm]/best",
+    Quality.low: "136+bestaudio[ext=webm]/worst",
 }
 
 
@@ -87,8 +89,8 @@ def run_ffmpeg(ffmpeg: str, arguments: list[str], action: str) -> None:
 def downloader(
     url: str,
     audio_format: AudioFormat,
-    quality: Quality ,
-    source_format: str | None ,
+    quality: Quality,
+    source_format: str | None,
     output: Path | None,
     force: bool,
     debug: bool,
@@ -99,10 +101,14 @@ def downloader(
         parsed_url.scheme not in {"http", "https"}
         or parsed_url.hostname not in ALLOWED_HOSTNAMES
     ):
-        raise typer.BadParameter("URL must be a YouTube Music link on music.youtube.com.")
+        raise typer.BadParameter(
+            "URL must be a YouTube Music link on music.youtube.com."
+        )
 
-    output_dir = output.parent if output is not None else Path("downloads")
+    output_dir = output.parent if output is not None else user_music_path() / "vytmdl"
+
     output_dir.mkdir(parents=True, exist_ok=True)
+
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         console.print("[bold red]ffmpeg was not found on PATH.[/]")
@@ -124,11 +130,13 @@ def downloader(
         )
 
     try:
-        with tempfile.TemporaryDirectory(prefix="ytmusic-", dir=output_dir) as temporary_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="ytmusic-", dir=user_cache_path("vytmdl", ensure_exists=True)
+        ) as temporary_dir:
             temporary_path = Path(temporary_dir)
             logger.info("Downloading source audio, video, and metadata.")
             with Progress(
-                TextColumn("[green bold][DL][reset]     {task.description}"),
+                TextColumn("[green bold]DL[reset] {task.description}"),
                 BarColumn(),
                 DownloadColumn(),
                 TransferSpeedColumn(),
@@ -161,7 +169,7 @@ def downloader(
                     "outtmpl": str(temporary_path / "%(title)s.%(ext)s"),
                     "postprocessors": [{"key": "FFmpegMetadata"}],
                     "progress_hooks": [update_progress],
-                    "logger": logging,
+                    "logger": logger,
                     "quiet": True,
                     "verbose": debug,
                     "noplaylist": True,
@@ -172,6 +180,7 @@ def downloader(
 
                 with YoutubeDL(cast(Any, options)) as ydl:
                     info = ydl.extract_info(url, download=True)
+
             if info.get("_type") == "playlist":
                 raise RuntimeError(
                     "Playlist URLs are not supported yet; provide a single track URL."
@@ -182,7 +191,7 @@ def downloader(
                 raise RuntimeError("yt-dlp did not produce a media file.")
             source_path = source_files[0]
             cover_path = temporary_path / "cover.png"
-            logger.info("Extracting the first video frame as cover art.")
+            logger.info("Extracting the video frame as cover art.")
             run_ffmpeg(
                 ffmpeg,
                 [
@@ -200,8 +209,13 @@ def downloader(
                 "Cover extraction",
             )
 
-            title = sanitize_filename(str(info.get("title") or source_path.stem)).strip() or "audio"
-            extension = "ogg" if audio_format is AudioFormat.vorbis else audio_format.value
+            title = (
+                sanitize_filename(str(info.get("title") or source_path.stem)).strip()
+                or "audio"
+            )
+            extension = (
+                "ogg" if audio_format is AudioFormat.vorbis else audio_format.value
+            )
             if output is None:
                 output_path = output_dir / f"{title}.{extension}"
             elif output.suffix.lower() == f".{extension}":
@@ -227,7 +241,11 @@ def downloader(
             cover_codec = ""
             conversion_args = ["-n", "-i", str(source_path)]
             if ffmpeg_embeds_cover:
-                cover_codec = "mjpeg" if audio_format in {AudioFormat.mp3, AudioFormat.m4a} else "copy"
+                cover_codec = (
+                    "mjpeg"
+                    if audio_format in {AudioFormat.mp3, AudioFormat.m4a}
+                    else "copy"
+                )
                 conversion_args.extend(
                     [
                         "-i",
@@ -265,7 +283,10 @@ def downloader(
                 conversion_args.extend(["-id3v2_version", "3"])
             conversion_args.append(str(converted_path))
 
-            logger.info("Converting to %s and embedding metadata and cover art.", audio_format.value.upper())
+            logger.info(
+                "Converting to [green]%s[reset] and embedding metadata and cover art.",
+                audio_format.value.upper(),
+            )
             try:
                 run_ffmpeg(ffmpeg, conversion_args, "Audio conversion")
                 if not ffmpeg_embeds_cover:
@@ -274,18 +295,22 @@ def downloader(
                     picture.mime = "image/png"
                     picture.desc = "Cover (front)"
                     picture.data = cover_path.read_bytes()
-                    audio = OggOpus(converted_path) if audio_format is AudioFormat.opus else OggVorbis(converted_path)
+                    audio = (
+                        OggOpus(converted_path)
+                        if audio_format is AudioFormat.opus
+                        else OggVorbis(converted_path)
+                    )
                     audio["metadata_block_picture"] = [
                         base64.b64encode(picture.write()).decode("ascii")
                     ]
                     audio.save()
             except (MutagenError, OSError) as error:
-                raise RuntimeError(f"Cover embedding failed: {error}") from error
+                raise RuntimeError(f"Cover embedding failed:WARNING {error}") from error
 
             if output_path.exists():
-                logger.warning("Output file already exists: %s", output_path)
+                logger.warning("File already exists: [cyan]%s", output_path)
                 if not force and not Confirm.ask(
-                    f"Replace  [yellow]{output_path}[/]?",
+                    f"[bold yellow]QN[reset] [red bold]Overwrite[reset] [yellow]{output_path}[/]?",
                     console=console,
                     default=True,
                 ):
@@ -295,41 +320,53 @@ def downloader(
                     logger.warning("Replacing existing output because --force was set.")
             converted_path.replace(output_path)
 
+        songinfo: dict = fetch_track_metadata(url)
+        if songinfo != None:
+            metsong: Any = MutagenFILE(output_path, easy=True)
+            metsong["title"] = songinfo["title"]
+            if songinfo["track"] and metsong["albumartist"] != None:
+                metsong["tracknumber"] = str(songinfo["track"])
+                metsong["albumartist"] = songinfo["album_artist"]
+            metsong.save()
+
         logger.info(
-            f"Download complete: "
-            f"[cyan][link=file://{output_path}]{output_path}[/link][/cyan]"
+            "Download complete: "
+            f"[cyan bold][link='{Path(output_path)}']{output_path}[/link][/bold cyan]"
         )
 
     except (DownloadError, RuntimeError) as error:
         console.print(f"[bold red]Download failed:[/] {error}")
-        raise typer.Exit(code=1) from error\
+        raise typer.Exit(code=1) from error
 
 
 @app.command()
 def vytmdl(
-    url: str = typer.Argument(
-        ...,
-        help="YT Music URL Link."
-    ),
-    audio_format: Annotated[AudioFormat, typer.Option(
-        "--format", "-F", help="Output audio format."
-    )] = AudioFormat.mp3,
-    quality: Annotated[Quality, typer.Option(
-        "--quality",
-        "-Q",
-        help="Presets for source quality.",
-    )] = Quality.high,
+    url: str = typer.Argument(..., help="YT Music URL Link."),
+    audio_format: Annotated[
+        AudioFormat, typer.Option("--format", "-F", help="Output audio format.")
+    ] = AudioFormat.m4a,
+    quality: Annotated[
+        Quality,
+        typer.Option(
+            "--quality",
+            "-Q",
+            help="Presets for source quality.",
+        ),
+    ] = Quality.high,
     source_format: str | None = typer.Option(
         None,
         "--source-format",
         "-S",
         help="Custom yt-dlp source selector, e.g. '248+251'.",
     ),
-    output: Annotated[Path | None, typer.Option(
-        "--output",
-        "-o",
-        help="Output file path; its extension follows --format.",
-    )] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Output file path; its extension follows --format.",
+        ),
+    ] = None,
     force: bool = typer.Option(
         False,
         "--force",
@@ -341,11 +378,20 @@ def vytmdl(
     """
     CLI to download YTM audio using yt-dlp. and embed with cover, metadata. like a good audio file.
     """
-    downloader(url=url, audio_format=audio_format, quality=quality,source_format=source_format,output=output,force=force, debug=debug)
+    downloader(
+        url=url,
+        audio_format=audio_format,
+        quality=quality,
+        source_format=source_format,
+        output=output,
+        force=force,
+        debug=debug,
+    )
 
 
 def main():
     app()
+
 
 if __name__ == "__main__":
     app()

@@ -6,9 +6,11 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mutagen>=1.48.1",
+    "platformdirs>=4.14.9",
     "rich>=15.0.0",
     "typer>=0.29.2",
-    "yt-dlp>=2026.10.26",
+    "yt-dlp>=2026.12.06",
+    "ytmusicapi>=1.12.4",
 ]
 authors = [
     { name = "Veha0001", email = "84841152+Veha0001@users.noreply.github.com" },
