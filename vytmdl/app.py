@@ -55,9 +55,14 @@ class AudioFormat(str, Enum):
 
 
 class Quality(str, Enum):
-    high = "high"
-    normal = "normal"
-    low = "low"
+    # Video + Audio
+    vhi = "vid_high"
+    vme = "vid_medium"
+    vlw = "vid_low"
+    # Audio Only
+    ahi = "adi_high"
+    ame = "adi_medium"
+    alw = "adi_low"
 
 
 ALLOWED_HOSTNAMES = {
@@ -67,9 +72,14 @@ ALLOWED_HOSTNAMES = {
     # "youtu.be"
 }
 SOURCE_FORMATS = {
-    Quality.high: "136+bestaudio[ext=webm]/best",
-    Quality.normal: "136+bestaudio[ext=webm]/best",
-    Quality.low: "136+bestaudio[ext=webm]/worst",
+    # Video + Audio
+    Quality.vhi: "136+bestaudio[ext=webm]/best",
+    Quality.vme: "136+bestaudio[ext=webm]/best",
+    Quality.vlw: "136+bestaudio[ext=webm]/worst",
+    # Audio Only
+    Quality.ahi: "bestaudio[ext=webm]/best",
+    Quality.ame: "bestaudio[ext=webm]/best",
+    Quality.alw: "bestaudio[ext=webm]/worst",
 }
 
 
@@ -115,7 +125,6 @@ def downloader(
         raise typer.Exit(code=1)
 
     logger.setLevel(logging.DEBUG if debug else logging.INFO)
-
     logger.addHandler(
         RichHandler(console=console, show_time=False, show_path=False, markup=True)
     )
@@ -169,8 +178,9 @@ def downloader(
                     "outtmpl": str(temporary_path / "%(title)s.%(ext)s"),
                     "postprocessors": [{"key": "FFmpegMetadata"}],
                     "progress_hooks": [update_progress],
-                    "logger": logger,
+                    "logger": logging,
                     "quiet": True,
+                    "colors": False,
                     "verbose": debug,
                     "noplaylist": True,
                     "playlist_items": "1",
@@ -321,6 +331,7 @@ def downloader(
             converted_path.replace(output_path)
 
         songinfo: dict = fetch_track_metadata(url)
+        logger.debug(songinfo.keys())
         if songinfo != None:
             metsong: Any = MutagenFILE(output_path, easy=True)
             metsong["title"] = songinfo["title"]
@@ -332,7 +343,7 @@ def downloader(
 
         logger.info(
             "Download complete: "
-            f"[cyan bold][link='{Path(output_path)}']{output_path}[/link][/bold cyan]"
+            f"[cyan bold][link='{Path(output_path)}']{output_path}[/]"
         )
 
     except (DownloadError, RuntimeError) as error:
@@ -353,7 +364,7 @@ def vytmdl(
             "-Q",
             help="Presets for source quality.",
         ),
-    ] = Quality.high,
+    ] = Quality.vhi,
     source_format: str | None = typer.Option(
         None,
         "--source-format",
