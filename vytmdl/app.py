@@ -8,6 +8,8 @@ import logging
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -39,7 +41,7 @@ from rich.progress import (
 )
 from rich.prompt import Confirm
 from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError, sanitize_filename
+from yt_dlp.utils import DownloadError, PagedList, sanitize_filename
 
 from .ytmapi import fetch_track_metadata
 
@@ -52,12 +54,40 @@ console = Console(stderr=True, force_terminal=True)
 logger = logging.getLogger(__name__)
 
 
+class YtDlpLogger:
+    def debug(self, message: str) -> None:
+        logger.debug("%s", message)
+
+    def info(self, message: str) -> None:
+        logger.info("%s", message)
+
+    def warning(self, message: str) -> None:
+        if message.startswith(
+            "[youtube:tab] YouTube Music is not directly supported."
+        ):
+            return
+        logger.warning("%s", message)
+
+    def error(self, message: str) -> None:
+        logger.error("%s", message)
+
+
 class AudioFormat(str, Enum):
     mp3 = "mp3"
     m4a = "m4a"
     flac = "flac"
     opus = "opus"
     vorbis = "vorbis"
+
+
+AUDIO_FILE_EXTENSIONS = {".mp3", ".m4a", ".flac", ".opus", ".ogg"}
+
+
+def has_audio_extension(path: Path) -> bool:
+    return (
+        path.suffix.lower() in AUDIO_FILE_EXTENSIONS
+        and not (path.exists() and path.is_dir())
+    )
 
 
 class SourceQuality(str, Enum):
@@ -71,6 +101,15 @@ class SourceQuality(str, Enum):
     audio_low = "audio_low"
 
 
+@dataclass(frozen=True)
+class DownloadedTrack:
+    track_index: int
+    track_url: str
+    info: Mapping[Any, Any]
+    track_temp: Path
+    source_path: Path
+
+
 ALLOWED_HOSTNAMES = {
     "music.youtube.com",
     # "www.youtube.com",
@@ -79,9 +118,9 @@ ALLOWED_HOSTNAMES = {
 }
 SOURCE_FORMATS = {
     # Video + Audio
-    SourceQuality.video_high: "136+bestaudio[ext=webm]/best",
-    SourceQuality.video_medium: "136+bestaudio[ext=webm]/best",
-    SourceQuality.video_low: "136+bestaudio[ext=webm]/worst",
+    SourceQuality.video_high: "247+bestaudio[ext=webm]/best",
+    SourceQuality.video_medium: "247+bestaudio[ext=webm]/best",
+    SourceQuality.video_low: "247+bestaudio[ext=webm]/worst",
     # Audio Only
     SourceQuality.audio_high: "bestaudio[ext=webm]/best",
     SourceQuality.audio_medium: "bestaudio[ext=webm]/best",
@@ -194,7 +233,7 @@ def embed_cover(audio_path: Path, cover_data: bytes, mime: str) -> None:
         )
 
 
-def playlist_video_id(entry: dict[str, Any]) -> str | None:
+def playlist_video_id(entry: Mapping[Any, Any]) -> str | None:
     video_id = entry.get("id")
     if video_id:
         return str(video_id)
@@ -206,56 +245,37 @@ def playlist_video_id(entry: dict[str, Any]) -> str | None:
     return video_ids[0] if video_ids and video_ids[0] else None
 
 
-def download_track(
+def download_track_source(
     track_url: str,
-    track_entry: dict[str, Any],
     track_index: int,
-    is_playlist: bool,
     ydl_options: dict[str, Any],
-    audio_format: AudioFormat,
-    quality: SourceQuality,
-    mcover: bool,
-    source_format: str | None,
-    output: Path | None,
-    output_dir: Path,
-    force: bool,
-    ffmpeg: str,
     temporary_path: Path,
-) -> Path | None:
+) -> DownloadedTrack:
     track_temp = temporary_path / f"track-{track_index:04d}"
     track_temp.mkdir()
-    options = {
-        **ydl_options,
-        "format": source_format
-        or (
-            AUDIO_ONLY_SOURCE_FORMATS[quality]
-            if mcover
-            else SOURCE_FORMATS[quality]
-        ),
-        "outtmpl": str(track_temp / "%(title)s.%(ext)s"),
-        "postprocessors": [{"key": "FFmpegMetadata"}],
-        "noplaylist": True,
-    }
-
+    options = {**ydl_options, "outtmpl": str(track_temp / "%(title)s.%(ext)s")}
     with YoutubeDL(cast(Any, options)) as ydl:
         info = ydl.extract_info(track_url, download=True)
 
+    logger.debug("yt-dlp track info:\n%s", pretty_repr(info))
+    if not isinstance(info, Mapping):
+        raise TypeError(f"yt-dlp returned invalid track metadata for {track_url}.")
     if info.get("_type") == "playlist":
         raise RuntimeError("Expected one track, but yt-dlp returned a playlist.")
 
     source_path = None
-    source_candidates = [info.get("filepath"), info.get("_filename")]
+    source_candidates: list[object] = [info.get("filepath"), info.get("_filename")]
     requested_downloads = info.get("requested_downloads") or []
     if isinstance(requested_downloads, list):
         source_candidates.extend(
             download.get("filepath")
             for download in requested_downloads
-            if isinstance(download, dict)
+            if isinstance(download, Mapping)
         )
     for candidate in source_candidates:
-        if not candidate:
+        if not isinstance(candidate, (Path, str)) or not candidate:
             continue
-        path = Path(str(candidate))
+        path = Path(candidate)
         if not path.is_absolute():
             path = track_temp / path
         if path.is_file():
@@ -271,10 +291,36 @@ def download_track(
             raise RuntimeError(f"yt-dlp produced no media file for {track_url}.")
         source_path = source_files[0]
 
-    songinfo = fetch_track_metadata(track_url)
+    return DownloadedTrack(
+        track_index=track_index,
+        track_url=track_url,
+        info=info,
+        track_temp=track_temp,
+        source_path=source_path,
+    )
+
+
+def process_track(
+    downloaded: DownloadedTrack,
+    track_entry: Mapping[Any, Any],
+    songinfo: Mapping[Any, Any],
+    is_playlist: bool,
+    audio_format: AudioFormat,
+    mcover: bool,
+    output: Path | None,
+    output_dir: Path,
+    force: bool,
+    ffmpeg: str,
+) -> Path | None:
+    track_url = downloaded.track_url
+    track_temp = downloaded.track_temp
+    info = downloaded.info
+    source_path = downloaded.source_path
+
+    logger.debug("songinfo:\n%s", pretty_repr(songinfo))
     if mcover:
         cover_url = songinfo.get("track_thumbbest")
-        if not cover_url:
+        if not isinstance(cover_url, str) or not cover_url:
             raise RuntimeError(
                 f"YouTube Music did not provide a cover thumbnail for {track_url}."
             )
@@ -309,16 +355,16 @@ def download_track(
         or "audio"
     )
     extension = "ogg" if audio_format is AudioFormat.vorbis else audio_format.value
-    if is_playlist:
-        output_path = output_dir / f"{track_index:03d} - {title}.{extension}"
-    elif output is None:
+    if is_playlist or output is None:
         output_path = output_dir / f"{title}.{extension}"
-    elif output.suffix.lower() == f".{extension}":
-        output_path = output
-    elif output.suffix:
-        output_path = output.with_suffix(f".{extension}")
+    elif has_audio_extension(output):
+        output_path = (
+            output
+            if output.suffix.lower() == f".{extension}"
+            else output.with_suffix(f".{extension}")
+        )
     else:
-        output_path = output.with_name(f"{output.name}.{extension}")
+        output_path = output_dir / f"{title}.{extension}"
 
     converted_path = track_temp / f"converted.{extension}"
     audio_codecs = {
@@ -367,7 +413,7 @@ def download_track(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
-        logger.warning("File already exists: [cyan]%s", output_path)
+        logger.info("Output already exists: [cyan]%s", output_path)
         if not force and not Confirm.ask(
             f"[bold yellow]Overwrite[/] [yellow]{output_path}[/]?",
             console=console,
@@ -377,12 +423,129 @@ def download_track(
             return None
         if force:
             logger.warning("Replacing existing output because --force was set.")
-    converted_path.replace(output_path)
+    try:
+        shutil.move(str(converted_path), str(output_path))
+    except PermissionError as error:
+        raise RuntimeError(
+            f"Cannot replace {output_path}; close any app using it and retry."
+        ) from error
     logger.info(
         "Download complete: "
         f"[cyan bold][link='{Path(output_path)}']{output_path}[/]"
     )
     return output_path
+
+
+def process_downloaded_tracks(
+    downloaded_tracks: list[tuple[DownloadedTrack, Mapping[Any, Any]]],
+    failures: list[str],
+    track_count: int,
+    is_playlist: bool,
+    listing: Mapping[Any, Any],
+    output_root: Path,
+    output: Path | None,
+    audio_format: AudioFormat,
+    mcover: bool,
+    force: bool,
+    ffmpeg: str,
+) -> None:
+    for failure in failures:
+        logger.error("Track download failed: %s", failure)
+
+    if not downloaded_tracks:
+        if failures:
+            raise RuntimeError(
+                f"Downloaded 0 tracks; {len(failures)} track(s) failed."
+            )
+        raise RuntimeError("No tracks were downloaded.")
+
+    prepared_tracks: list[
+        tuple[DownloadedTrack, Mapping[Any, Any], Mapping[Any, Any]]
+    ] = []
+    for downloaded, entry in downloaded_tracks:
+        try:
+            songinfo = fetch_track_metadata(downloaded.track_url)
+            prepared_tracks.append((downloaded, entry, songinfo))
+        except (
+            DownloadError,
+            MutagenError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            if not is_playlist:
+                raise
+            failure = f"{entry.get('title') or downloaded.track_url}: {error}"
+            failures.append(failure)
+            logger.error("Track metadata failed: %s", failure)
+
+    if is_playlist and prepared_tracks:
+        first_songinfo = prepared_tracks[0][2]
+        folder_title = (
+            listing.get("title")
+            or first_songinfo.get("album")
+            or first_songinfo.get("title")
+            or "playlist"
+        )
+        folder_title = str(folder_title).strip()
+        album_prefix = "Album - "
+        if folder_title.casefold().startswith(album_prefix.casefold()):
+            folder_title = folder_title[len(album_prefix) :].strip()
+        folder_name = sanitize_filename(folder_title).strip() or "playlist"
+        output_dir = output_root / folder_name
+        output_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        output_dir = output_root
+
+    completed = 0
+    skipped = 0
+    for downloaded, entry, songinfo in prepared_tracks:
+        logger.info(
+            "Processing track %d of %d: %s",
+            downloaded.track_index,
+            track_count,
+            entry.get("title") or downloaded.info.get("title") or "audio",
+        )
+        try:
+            result = process_track(
+                downloaded=downloaded,
+                track_entry=entry,
+                songinfo=songinfo,
+                is_playlist=is_playlist,
+                audio_format=audio_format,
+                mcover=mcover,
+                output=output,
+                output_dir=output_dir,
+                force=force,
+                ffmpeg=ffmpeg,
+            )
+            if result is not None:
+                completed += 1
+            else:
+                skipped += 1
+        except (
+            DownloadError,
+            MutagenError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            if not is_playlist:
+                raise
+            failure = f"{entry.get('title') or downloaded.track_url}: {error}"
+            failures.append(failure)
+            logger.error("Track processing failed: %s", failure)
+
+    if failures:
+        raise RuntimeError(
+            f"Processed {completed} track(s); {len(failures)} track(s) failed."
+        )
+    if completed == 0 and skipped == 0:
+        raise RuntimeError("No tracks were processed.")
+    if skipped and completed == 0:
+        logger.info("All existing files were kept.")
 
 
 def downloader(
@@ -445,7 +608,7 @@ def downloader(
         )
 
     base_options: dict[str, Any] = {
-        "logger": logging,
+        "logger": YtDlpLogger(),
         "quiet": True,
         "colors": False,
         "verbose": debug,
@@ -463,44 +626,49 @@ def downloader(
         }
         with YoutubeDL(cast(Any, listing_options)) as ydl:
             listing = ydl.extract_info(url, download=False)
+        if not isinstance(listing, dict):
+            raise TypeError("yt-dlp returned invalid playlist metadata.")
+        logger.debug("yt-dlp listing:\n%s", pretty_repr(listing))
 
         is_playlist = is_playlist_url or listing.get("_type") == "playlist"
         if is_playlist:
-            entries = [
-                entry
-                for entry in listing.get("entries") or []
-                if isinstance(entry, dict)
-            ]
+            raw_entries = listing.get("entries") or []
+            if isinstance(raw_entries, PagedList):
+                entries = [
+                    raw_entries[index] for index in range(len(raw_entries))
+                ]
+            else:
+                entries = raw_entries
         else:
             entries = [listing]
-        track_entries = [
-            (index, entry, playlist_video_id(entry))
-            for index, entry in enumerate(entries, start=1)
-        ]
-        track_entries = [
-            (index, entry, video_id)
-            for index, entry, video_id in track_entries
-            if video_id
-        ]
+
+        track_entries: list[tuple[int, Mapping[Any, Any], str]] = []
+        for index, entry in enumerate(entries, start=1):
+            if not isinstance(entry, Mapping):
+                continue
+            video_id = playlist_video_id(entry)
+            if video_id:
+                track_entries.append((index, entry, video_id))
         if not track_entries:
             raise RuntimeError("No downloadable tracks were found at this URL.")
 
         if is_playlist and output is not None:
-            if output.suffix:
+            if has_audio_extension(output):
                 raise typer.BadParameter(
                     "--output must be a directory when downloading a playlist."
                 )
-            output_dir = output
+            output_root = output
         else:
-            output_dir = (
-                output.parent if output is not None else user_music_path() / "vytmdl"
+            output_root = (
+                output.parent
+                if output is not None and has_audio_extension(output)
+                else output or user_music_path() / "vytmdl"
             )
-        output_dir.mkdir(parents=True, exist_ok=True)
+        output_root.mkdir(parents=True, exist_ok=True)
 
-        logger.info(
-            "Found %d track(s).",
-            len(track_entries),
-        )
+        logger.info("Found %d track(s).", len(track_entries))
+        failures: list[str] = []
+        downloaded_tracks: list[tuple[DownloadedTrack, Mapping[Any, Any]]] = []
         with tempfile.TemporaryDirectory(
             prefix="ytmusic-", dir=user_cache_path("vytmdl", ensure_exists=True)
         ) as temporary_dir:
@@ -515,7 +683,7 @@ def downloader(
             ) as progress:
                 tasks: dict[str, TaskID] = {}
 
-                def update_progress(data: dict) -> None:
+                def update_progress(data: dict[str, Any]) -> None:
                     filename = data.get("filename")
                     status = data.get("status")
                     if not filename or status not in {"downloading", "finished"}:
@@ -534,40 +702,27 @@ def downloader(
 
                 ydl_options = {
                     **base_options,
+                    "format": source_format
+                    or (
+                        AUDIO_ONLY_SOURCE_FORMATS[quality]
+                        if mcover
+                        else SOURCE_FORMATS[quality]
+                    ),
+                    "postprocessors": [{"key": "FFmpegMetadata"}],
                     "progress_hooks": [update_progress],
+                    "noplaylist": True,
                 }
-                failures: list[str] = []
-                completed = 0
+                logger.info("Downloading source audio for %d track(s).", len(track_entries))
                 for track_index, entry, video_id in track_entries:
                     track_url = f"https://music.youtube.com/watch?v={video_id}"
-                    if is_playlist:
-                        logger.info(
-                            "Downloading track %d of %d: %s",
-                            track_index,
-                            len(track_entries),
-                            entry.get("title") or video_id,
-                        )
-                    else:
-                        logger.info("Downloading source audio and metadata.")
                     try:
-                        result = download_track(
+                        downloaded = download_track_source(
                             track_url=track_url,
-                            track_entry=entry,
                             track_index=track_index,
-                            is_playlist=is_playlist,
                             ydl_options=ydl_options,
-                            audio_format=audio_format,
-                            quality=quality,
-                            mcover=mcover,
-                            source_format=source_format,
-                            output=output,
-                            output_dir=output_dir,
-                            force=force,
-                            ffmpeg=ffmpeg,
                             temporary_path=temporary_path,
                         )
-                        if result is not None:
-                            completed += 1
+                        downloaded_tracks.append((downloaded, entry))
                     except (
                         DownloadError,
                         MutagenError,
@@ -580,14 +735,19 @@ def downloader(
                             raise
                         failure = f"{entry.get('title') or video_id}: {error}"
                         failures.append(failure)
-                        logger.error("Track failed: %s", failure)
-
-        if failures:
-            raise RuntimeError(
-                f"Downloaded {completed} track(s); {len(failures)} track(s) failed."
+            process_downloaded_tracks(
+                downloaded_tracks=downloaded_tracks,
+                failures=failures,
+                track_count=len(track_entries),
+                is_playlist=is_playlist,
+                listing=listing,
+                output_root=output_root,
+                output=output,
+                audio_format=audio_format,
+                mcover=mcover,
+                force=force,
+                ffmpeg=ffmpeg,
             )
-        if completed == 0:
-            raise RuntimeError("No tracks were downloaded.")
     except (
         DownloadError,
         MutagenError,
@@ -613,15 +773,15 @@ def vytmdl(
             "-Q",
             help=(
                 "Source quality preset. Video+audio sources are only downloaded "
-                "for frame covers; -m uses audio-only."
+                "for video-frame covers; thumbnail covers use audio-only."
             ),
         ),
     ] = SourceQuality.video_high,
-    mcover: bool = typer.Option(
+    video_frame: bool = typer.Option(
         False,
-        "--mcover",
-        "-m",
-        help="Use the highest-resolution YouTube Music thumbnail instead of a video frame.",
+        "--video-frame",
+        "-vf",
+        help="Extract cover art from the video frame instead of using the YouTube Music thumbnail.",
     ),
     source_format: str | None = typer.Option(
         None,
@@ -641,7 +801,7 @@ def vytmdl(
         typer.Option(
             "--output",
             "-o",
-        help="Output file path, or destination directory for a playlist.",
+            help="Audio file path with an audio extension, or an output directory.",
         ),
     ] = None,
     force: bool = typer.Option(
@@ -659,7 +819,7 @@ def vytmdl(
         url=url,
         audio_format=audio_format,
         quality=quality,
-        mcover=mcover,
+        mcover=not video_frame,
         source_format=source_format,
         output=output,
         force=force,
