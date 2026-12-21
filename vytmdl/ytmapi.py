@@ -15,8 +15,31 @@ def _artist_names(artists: list[dict]) -> str:
     )
 
 
+def _best_thumbnail_url(thumbnails: list[dict]) -> str | None:
+    thumbnails = thumbnails or []
+    candidates = [
+        (index, thumbnail)
+        for index, thumbnail in enumerate(thumbnails)
+        if thumbnail.get("url")
+    ]
+    if not candidates:
+        return None
+
+    _, thumbnail = max(
+        candidates,
+        key=lambda item: (
+            int(item[1].get("width") or 0) * int(item[1].get("height") or 0),
+            item[0],
+        ),
+    )
+    return thumbnail["url"]
+
+
 def fetch_track_metadata(url: str) -> dict:
-    video_id = parse_qs(urlparse(url).query)["v"][0]
+    video_ids = parse_qs(urlparse(url).query).get("v")
+    if not video_ids or not video_ids[0]:
+        raise ValueError("YouTube Music URL is missing a video ID.")
+    video_id = video_ids[0]
 
     watch: dict = yt.get_watch_playlist(video_id)
     track = watch["tracks"][0]
@@ -43,7 +66,7 @@ def fetch_track_metadata(url: str) -> dict:
             if artist.get("id")
             else None
         ),
-        "track_thumbbest": track["thumbnail"][-1]["url"],
+        "track_thumbbest": _best_thumbnail_url(track.get("thumbnail", [])),
     }
 
     album_info = track.get("album")

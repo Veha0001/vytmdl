@@ -1,7 +1,7 @@
 [project]
 name = "vytmdl"
 dynamic = ["version"]
-description = "Downlaod audio by yt-dlp, with good frame cover."
+description = "Download YouTube Music audio with high-resolution cover art."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

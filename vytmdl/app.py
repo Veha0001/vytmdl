@@ -11,17 +11,23 @@ import tempfile
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, cast
+from urllib.error import URLError
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 import typer
 from mutagen import File as MutagenFILE
 from mutagen import MutagenError
-from mutagen.flac import Picture
+from mutagen.flac import FLAC, Picture
+from mutagen.id3 import APIC
+from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from platformdirs import user_cache_path, user_music_path
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.pretty import pretty_repr
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -54,15 +60,15 @@ class AudioFormat(str, Enum):
     vorbis = "vorbis"
 
 
-class Quality(str, Enum):
+class SourceQuality(str, Enum):
     # Video + Audio
-    vhi = "vid_high"
-    vme = "vid_medium"
-    vlw = "vid_low"
+    video_high = "video_high"
+    video_medium = "video_medium"
+    video_low = "video_low"
     # Audio Only
-    ahi = "adi_high"
-    ame = "adi_medium"
-    alw = "adi_low"
+    audio_high = "audio_high"
+    audio_medium = "audio_medium"
+    audio_low = "audio_low"
 
 
 ALLOWED_HOSTNAMES = {
@@ -73,13 +79,21 @@ ALLOWED_HOSTNAMES = {
 }
 SOURCE_FORMATS = {
     # Video + Audio
-    Quality.vhi: "136+bestaudio[ext=webm]/best",
-    Quality.vme: "136+bestaudio[ext=webm]/best",
-    Quality.vlw: "136+bestaudio[ext=webm]/worst",
+    SourceQuality.video_high: "136+bestaudio[ext=webm]/best",
+    SourceQuality.video_medium: "136+bestaudio[ext=webm]/best",
+    SourceQuality.video_low: "136+bestaudio[ext=webm]/worst",
     # Audio Only
-    Quality.ahi: "bestaudio[ext=webm]/best",
-    Quality.ame: "bestaudio[ext=webm]/best",
-    Quality.alw: "bestaudio[ext=webm]/worst",
+    SourceQuality.audio_high: "bestaudio[ext=webm]/best",
+    SourceQuality.audio_medium: "bestaudio[ext=webm]/best",
+    SourceQuality.audio_low: "bestaudio[ext=webm]/worst",
+}
+AUDIO_ONLY_SOURCE_FORMATS = {
+    SourceQuality.video_high: "bestaudio[ext=webm]/best",
+    SourceQuality.video_medium: "bestaudio[ext=webm]/best",
+    SourceQuality.video_low: "bestaudio[ext=webm]/worst",
+    SourceQuality.audio_high: "bestaudio[ext=webm]/best",
+    SourceQuality.audio_medium: "bestaudio[ext=webm]/best",
+    SourceQuality.audio_low: "bestaudio[ext=webm]/worst",
 }
 
 
@@ -96,10 +110,95 @@ def run_ffmpeg(ffmpeg: str, arguments: list[str], action: str) -> None:
         raise RuntimeError(f"{action} failed: {details}") from error
 
 
+def download_cover(url: str) -> tuple[bytes, str]:
+    try:
+        with urlopen(url, timeout=30) as response:
+            cover_data = response.read()
+            content_type = response.headers.get_content_type()
+    except (OSError, URLError) as error:
+        raise RuntimeError(f"Cover download failed: {error}") from error
+
+    if cover_data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif cover_data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    else:
+        raise RuntimeError(
+            f"Unsupported cover image type: {content_type or 'unknown'}."
+        )
+    return cover_data, mime
+
+
+def embed_cover(audio_path: Path, cover_data: bytes, mime: str) -> None:
+    if not isinstance(audio_path, Path):
+        raise TypeError("audio_path must be a pathlib.Path.")
+    if not isinstance(cover_data, bytes):
+        raise TypeError("cover_data must be bytes.")
+    if mime not in {"image/jpeg", "image/png"}:
+        raise TypeError("mime must be image/jpeg or image/png.")
+
+    audio = MutagenFILE(audio_path)
+    if audio is None:
+        raise TypeError(f"Unsupported audio file type: {audio_path}")
+
+    if isinstance(audio, MP3):
+        if audio.tags is None:
+            audio.add_tags()
+        tags = audio.tags
+        if tags is None:
+            raise TypeError("Mutagen did not initialize MP3 ID3 tags.")
+        tags.delall("APIC")
+        tags.add(
+            APIC(
+                encoding=3,
+                mime=mime,
+                type=3,
+                desc="Cover (front)",
+                data=cover_data,
+            )
+        )
+        audio.save(v2_version=3)
+    elif isinstance(audio, MP4):
+        if audio.tags is None:
+            audio.add_tags()
+        tags = audio.tags
+        if tags is None:
+            raise TypeError("Mutagen did not initialize MP4 tags.")
+        image_format = (
+            MP4Cover.FORMAT_JPEG if mime == "image/jpeg" else MP4Cover.FORMAT_PNG
+        )
+        tags["covr"] = [MP4Cover(cover_data, imageformat=image_format)]
+        audio.save()
+    elif isinstance(audio, FLAC):
+        picture = Picture()
+        picture.type = 3
+        picture.mime = mime
+        picture.desc = "Cover (front)"
+        picture.data = cover_data
+        audio.clear_pictures()
+        audio.add_picture(picture)
+        audio.save()
+    elif isinstance(audio, (OggOpus, OggVorbis)):
+        picture = Picture()
+        picture.type = 3
+        picture.mime = mime
+        picture.desc = "Cover (front)"
+        picture.data = cover_data
+        audio["metadata_block_picture"] = [
+            base64.b64encode(picture.write()).decode("ascii")
+        ]
+        audio.save()
+    else:
+        raise TypeError(
+            f"Cover embedding is not supported for {audio_path.suffix} files."
+        )
+
+
 def downloader(
     url: str,
     audio_format: AudioFormat,
-    quality: Quality,
+    quality: SourceQuality,
+    mcover: bool,
     source_format: str | None,
     output: Path | None,
     force: bool,
@@ -113,6 +212,19 @@ def downloader(
     ):
         raise typer.BadParameter(
             "URL must be a YouTube Music link on music.youtube.com."
+        )
+    if (
+        not mcover
+        and source_format is None
+        and quality
+        in {
+            SourceQuality.audio_high,
+            SourceQuality.audio_medium,
+            SourceQuality.audio_low,
+        }
+    ):
+        raise typer.BadParameter(
+            "Video-frame covers require a video_* quality; use --mcover for audio-only sources."
         )
 
     output_dir = output.parent if output is not None else user_music_path() / "vytmdl"
@@ -139,11 +251,12 @@ def downloader(
         )
 
     try:
+        songinfo = fetch_track_metadata(url)
         with tempfile.TemporaryDirectory(
             prefix="ytmusic-", dir=user_cache_path("vytmdl", ensure_exists=True)
         ) as temporary_dir:
             temporary_path = Path(temporary_dir)
-            logger.info("Downloading source audio, video, and metadata.")
+            logger.info("Downloading source audio and metadata.")
             with Progress(
                 TextColumn("[green bold]DL[reset] {task.description}"),
                 BarColumn(),
@@ -174,7 +287,12 @@ def downloader(
                     progress.update(task_id, total=total, completed=downloaded)
 
                 options: dict[str, Any] = {
-                    "format": source_format or SOURCE_FORMATS[quality],
+                    "format": source_format
+                    or (
+                        AUDIO_ONLY_SOURCE_FORMATS[quality]
+                        if mcover
+                        else SOURCE_FORMATS[quality]
+                    ),
                     "outtmpl": str(temporary_path / "%(title)s.%(ext)s"),
                     "postprocessors": [{"key": "FFmpegMetadata"}],
                     "progress_hooks": [update_progress],
@@ -200,24 +318,35 @@ def downloader(
             if not source_files:
                 raise RuntimeError("yt-dlp did not produce a media file.")
             source_path = source_files[0]
-            cover_path = temporary_path / "cover.png"
-            logger.info("Extracting the video frame as cover art.")
-            run_ffmpeg(
-                ffmpeg,
-                [
-                    "-y",
-                    "-ss",
-                    "0",
-                    "-i",
-                    str(source_path),
-                    "-map",
-                    "0:v:0",
-                    "-frames:v",
-                    "1",
-                    str(cover_path),
-                ],
-                "Cover extraction",
-            )
+            if mcover:
+                cover_url = songinfo.get("track_thumbbest")
+                if not cover_url:
+                    raise RuntimeError(
+                        "YouTube Music did not provide a cover thumbnail."
+                    )
+                logger.info("Downloading the highest-resolution YouTube Music cover.")
+                cover_data, cover_mime = download_cover(cover_url)
+            else:
+                cover_path = temporary_path / "cover.png"
+                logger.info("Extracting the video frame as cover art.")
+                run_ffmpeg(
+                    ffmpeg,
+                    [
+                        "-y",
+                        "-ss",
+                        "0",
+                        "-i",
+                        str(source_path),
+                        "-map",
+                        "0:v:0",
+                        "-frames:v",
+                        "1",
+                        str(cover_path),
+                    ],
+                    "Cover extraction",
+                )
+                cover_data = cover_path.read_bytes()
+                cover_mime = "image/png"
 
             title = (
                 sanitize_filename(str(info.get("title") or source_path.stem)).strip()
@@ -243,32 +372,7 @@ def downloader(
                 AudioFormat.opus: ["-c:a", "libopus", "-b:a", "160k"],
                 AudioFormat.vorbis: ["-c:a", "libvorbis", "-q:a", "5"],
             }
-            ffmpeg_embeds_cover = audio_format in {
-                AudioFormat.mp3,
-                AudioFormat.m4a,
-                AudioFormat.flac,
-            }
-            cover_codec = ""
-            conversion_args = ["-n", "-i", str(source_path)]
-            if ffmpeg_embeds_cover:
-                cover_codec = (
-                    "mjpeg"
-                    if audio_format in {AudioFormat.mp3, AudioFormat.m4a}
-                    else "copy"
-                )
-                conversion_args.extend(
-                    [
-                        "-i",
-                        str(cover_path),
-                        "-map",
-                        "0:a:0",
-                        "-map",
-                        "1:v:0",
-                    ]
-                )
-            else:
-                conversion_args.extend(["-map", "0:a:0"])
-
+            conversion_args = ["-n", "-i", str(source_path), "-map", "0:a:0"]
             conversion_args.extend(
                 [
                     "-map_metadata",
@@ -276,19 +380,6 @@ def downloader(
                     *audio_codecs[audio_format],
                 ]
             )
-            if ffmpeg_embeds_cover:
-                conversion_args.extend(
-                    [
-                        "-c:v",
-                        cover_codec,
-                        "-disposition:v:0",
-                        "attached_pic",
-                        "-metadata:s:v:0",
-                        "title=Album cover",
-                        "-metadata:s:v:0",
-                        "comment=Cover (front)",
-                    ]
-                )
             if audio_format is AudioFormat.mp3:
                 conversion_args.extend(["-id3v2_version", "3"])
             conversion_args.append(str(converted_path))
@@ -299,23 +390,9 @@ def downloader(
             )
             try:
                 run_ffmpeg(ffmpeg, conversion_args, "Audio conversion")
-                if not ffmpeg_embeds_cover:
-                    picture = Picture()
-                    picture.type = 3
-                    picture.mime = "image/png"
-                    picture.desc = "Cover (front)"
-                    picture.data = cover_path.read_bytes()
-                    audio = (
-                        OggOpus(converted_path)
-                        if audio_format is AudioFormat.opus
-                        else OggVorbis(converted_path)
-                    )
-                    audio["metadata_block_picture"] = [
-                        base64.b64encode(picture.write()).decode("ascii")
-                    ]
-                    audio.save()
+                embed_cover(converted_path, cover_data, cover_mime)
             except (MutagenError, OSError) as error:
-                raise RuntimeError(f"Cover embedding failed:WARNING {error}") from error
+                raise RuntimeError(f"Cover embedding failed: {error}") from error
 
             if output_path.exists():
                 logger.warning("File already exists: [cyan]%s", output_path)
@@ -330,15 +407,22 @@ def downloader(
                     logger.warning("Replacing existing output because --force was set.")
             converted_path.replace(output_path)
 
-        songinfo: dict = fetch_track_metadata(url)
-        logger.debug(songinfo.keys())
-        if songinfo != None:
+        logger.debug("songinfo:\n%s", pretty_repr(songinfo))
+        if songinfo:
             metsong: Any = MutagenFILE(output_path, easy=True)
-            metsong["title"] = songinfo["title"]
-            if (songinfo["track"] or songinfo["albumartist"] or songinfo["year"]) != None:
-                metsong["tracknumber"] = str(songinfo["track"])
-                metsong["albumartist"] = songinfo["album_artist"]
-                metsong["date"] = str(songinfo["year"])
+            if metsong is None:
+                raise RuntimeError(f"Could not read converted audio: {output_path}")
+            metadata = {
+                "title": songinfo.get("title"),
+                "artist": songinfo.get("artist"),
+                "album": songinfo.get("album"),
+                "albumartist": songinfo.get("album_artist"),
+                "tracknumber": songinfo.get("track"),
+                "date": songinfo.get("year"),
+            }
+            for key, value in metadata.items():
+                if value is not None:
+                    metsong[key] = str(value)
             metsong.save()
 
         logger.info(
@@ -346,7 +430,7 @@ def downloader(
             f"[cyan bold][link='{Path(output_path)}']{output_path}[/]"
         )
 
-    except (DownloadError, RuntimeError) as error:
+    except (DownloadError, RuntimeError, TypeError, ValueError) as error:
         console.print(f"[bold red]Download failed:[/] {error}")
         raise typer.Exit(code=1) from error
 
@@ -358,13 +442,22 @@ def vytmdl(
         AudioFormat, typer.Option("--format", "-F", help="Output audio format.")
     ] = AudioFormat.m4a,
     quality: Annotated[
-        Quality,
+        SourceQuality,
         typer.Option(
             "--quality",
             "-Q",
-            help="Presets for source quality.",
+            help=(
+                "Source quality preset. Video+audio sources are only downloaded "
+                "for frame covers; -m uses audio-only."
+            ),
         ),
-    ] = Quality.vhi,
+    ] = SourceQuality.video_high,
+    mcover: bool = typer.Option(
+        False,
+        "--mcover",
+        "-m",
+        help="Use the highest-resolution YouTube Music thumbnail instead of a video frame.",
+    ),
     source_format: str | None = typer.Option(
         None,
         "--source-format",
@@ -394,6 +487,7 @@ def vytmdl(
         url=url,
         audio_format=audio_format,
         quality=quality,
+        mcover=mcover,
         source_format=source_format,
         output=output,
         force=force,
