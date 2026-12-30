@@ -4,6 +4,7 @@
 # ///
 
 import base64
+import json
 import logging
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
 import typer
+from click.core import ParameterSource
 from mutagen import File as MutagenFILE
 from mutagen import MutagenError
 from mutagen.flac import FLAC, Picture
@@ -26,7 +28,7 @@ from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
-from platformdirs import user_cache_path, user_music_path
+from platformdirs import user_cache_path, user_config_path, user_music_path
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.pretty import pretty_repr
@@ -43,7 +45,7 @@ from rich.prompt import Confirm
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, PagedList, sanitize_filename
 
-from .ytmapi import fetch_track_metadata
+from .ytmapi import THUMBNAIL_SIZES, ThumbnailSize, fetch_track_metadata
 
 app = typer.Typer(
     context_settings={
@@ -90,15 +92,16 @@ def has_audio_extension(path: Path) -> bool:
     )
 
 
-class SourceQuality(str, Enum):
-    # Video + Audio
-    video_high = "video_high"
-    video_medium = "video_medium"
-    video_low = "video_low"
-    # Audio Only
-    audio_high = "audio_high"
-    audio_medium = "audio_medium"
-    audio_low = "audio_low"
+def confirm_overwrite(path: Path) -> bool:
+    logger.info('File exists: "%s".', path.name)
+    confirmed = Confirm.ask(
+        "[bold green]〉[/] Would you like to overwrite?",
+        console=console,
+        default=False,
+        show_default=False,
+    )
+
+    return confirmed
 
 
 @dataclass(frozen=True)
@@ -109,31 +112,61 @@ class DownloadedTrack:
     track_temp: Path
     source_path: Path
 
-
+CONFIG_PATH = user_config_path("vytmdl") / "config.json"
 ALLOWED_HOSTNAMES = {
     "music.youtube.com",
     # "www.youtube.com",
     # "youtube.com",
     # "youtu.be"
 }
-SOURCE_FORMATS = {
-    # Video + Audio
-    SourceQuality.video_high: "247+bestaudio[ext=webm]/best",
-    SourceQuality.video_medium: "247+bestaudio[ext=webm]/best",
-    SourceQuality.video_low: "247+bestaudio[ext=webm]/worst",
-    # Audio Only
-    SourceQuality.audio_high: "bestaudio[ext=webm]/best",
-    SourceQuality.audio_medium: "bestaudio[ext=webm]/best",
-    SourceQuality.audio_low: "bestaudio[ext=webm]/worst",
-}
-AUDIO_ONLY_SOURCE_FORMATS = {
-    SourceQuality.video_high: "bestaudio[ext=webm]/best",
-    SourceQuality.video_medium: "bestaudio[ext=webm]/best",
-    SourceQuality.video_low: "bestaudio[ext=webm]/worst",
-    SourceQuality.audio_high: "bestaudio[ext=webm]/best",
-    SourceQuality.audio_medium: "bestaudio[ext=webm]/best",
-    SourceQuality.audio_low: "bestaudio[ext=webm]/worst",
-}
+AUDIO_ONLY_SOURCE_FORMAT = "bestaudio[ext=webm]/bestaudio"
+VIDEO_FRAME_SOURCE_FORMAT = "bestvideo+bestaudio/best"
+DEFAULT_FOLDER_TEMPLATE = "{album_artists}/{album_name}"
+DEFAULT_COVER_QUALITY = 544
+
+
+def load_config(config_path: Path, no_config_file: bool) -> dict[str, Any]:
+    if no_config_file or not config_path.is_file():
+        return {}
+
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"Could not read config file {config_path}: {error}") from error
+
+    if not isinstance(config, dict):
+        raise TypeError(f"Config file must contain a JSON object: {config_path}")
+    return config
+
+
+def folder_for_track(
+    template: str, songinfo: Mapping[Any, Any], output_root: Path
+) -> Path:
+    artist = str(
+        songinfo.get("artist_name") or songinfo.get("artist") or "Unknown Artist"
+    )
+    album = str(songinfo.get("album") or songinfo.get("title") or "Unknown Album")
+    fields = {
+        "artist_name": artist,
+        "album_artist": str(songinfo.get("album_artist") or artist),
+        "album_artists": str(songinfo.get("album_artist") or artist),
+        "artist": artist,
+        "album_name": album,
+        "album": album,
+    }
+    components = template.replace("\\", "/").split("/")
+    if not template or any(not component for component in components):
+        raise ValueError("Folder template must contain non-empty path components.")
+    try:
+        rendered = [component.format_map(fields) for component in components]
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"Invalid folder template: {error}") from error
+
+    safe_components = [
+        sanitize_filename(component).strip().strip(".") or "Unknown"
+        for component in rendered
+    ]
+    return output_root.joinpath(*safe_components)
 
 
 def run_ffmpeg(ffmpeg: str, arguments: list[str], action: str) -> None:
@@ -318,43 +351,13 @@ def process_track(
     source_path = downloaded.source_path
 
     logger.debug("songinfo:\n%s", pretty_repr(songinfo))
-    if mcover:
-        cover_url = songinfo.get("track_thumbbest")
-        if not isinstance(cover_url, str) or not cover_url:
-            raise RuntimeError(
-                f"YouTube Music did not provide a cover thumbnail for {track_url}."
-            )
-        logger.info("Downloading the highest-resolution YouTube Music cover.")
-        cover_data, cover_mime = download_cover(cover_url)
-    else:
-        cover_path = track_temp / "cover.png"
-        logger.info("Extracting the video frame as cover art.")
-        run_ffmpeg(
-            ffmpeg,
-            [
-                "-y",
-                "-ss",
-                "0",
-                "-i",
-                str(source_path),
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                str(cover_path),
-            ],
-            "Cover extraction",
-        )
-        cover_data = cover_path.read_bytes()
-        cover_mime = "image/png"
-
     title = (
         sanitize_filename(
             str(info.get("title") or track_entry.get("title") or source_path.stem)
         ).strip()
         or "audio"
     )
-    extension = "ogg" if audio_format is AudioFormat.vorbis else audio_format.value
+    extension = audio_format.value
     if is_playlist or output is None:
         output_path = output_dir / f"{title}.{extension}"
     elif has_audio_extension(output):
@@ -386,43 +389,71 @@ def process_track(
         conversion_args.extend(["-id3v2_version", "3"])
     conversion_args.append(str(converted_path))
 
-    logger.info(
-        "Converting to [green]%s[reset] and embedding metadata and cover art.",
-        audio_format.value.upper(),
-    )
-    try:
-        run_ffmpeg(ffmpeg, conversion_args, "Audio conversion")
-        embed_cover(converted_path, cover_data, cover_mime)
-        metsong: Any = MutagenFILE(converted_path, easy=True)
-        if metsong is None:
-            raise RuntimeError(f"Could not read converted audio: {converted_path}")
-        metadata = {
-            "title": songinfo.get("title"),
-            "artist": songinfo.get("artist"),
-            "album": songinfo.get("album"),
-            "albumartist": songinfo.get("album_artist"),
-            "tracknumber": songinfo.get("track"),
-            "date": songinfo.get("year"),
-        }
-        for key, value in metadata.items():
-            if value is not None:
-                metsong[key] = str(value)
-        metsong.save()
-    except (MutagenError, OSError) as error:
-        raise RuntimeError(f"Audio tagging failed for {track_url}: {error}") from error
+    with console.status(
+        "[white]Downloading cover image[/]",
+        spinner_style="bold green",
+        spinner="point",
+    ) as task_status:
+        if mcover:
+            cover_url = songinfo.get("track_thumbbest")
+            if not isinstance(cover_url, str) or not cover_url:
+                raise RuntimeError(
+                    f"YouTube Music did not provide a cover thumbnail for {track_url}."
+                )
+            cover_data, cover_mime = download_cover(cover_url)
+        else:
+            cover_path = track_temp / "cover.png"
+            task_status.update(
+                "[white]Extracting video frame[/]",
+            )
+            run_ffmpeg(
+                ffmpeg,
+                [
+                    "-y",
+                    "-ss",
+                    "0",
+                    "-i",
+                    str(source_path),
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    str(cover_path),
+                ],
+                "Cover extraction",
+            )
+            cover_data = cover_path.read_bytes()
+            cover_mime = "image/png"
+
+        task_status.update(
+            f"[white]Converting {audio_format.value.upper()} and adding tags and cover[/]",
+        )
+        try:
+            run_ffmpeg(ffmpeg, conversion_args, "Audio conversion")
+            embed_cover(converted_path, cover_data, cover_mime)
+            metsong: Any = MutagenFILE(converted_path, easy=True)
+            if metsong is None:
+                raise RuntimeError(f"Could not read converted audio: {converted_path}")
+            metadata = {
+                "title": songinfo.get("title"),
+                "artist": songinfo.get("artist"),
+                "album": songinfo.get("album"),
+                "albumartist": songinfo.get("album_artist"),
+                "tracknumber": songinfo.get("track"),
+                "date": songinfo.get("year"),
+            }
+            for key, value in metadata.items():
+                if value is not None:
+                    metsong[key] = str(value)
+            metsong.save()
+        except (MutagenError, OSError) as error:
+            raise RuntimeError(
+                f"Audio tagging failed for {track_url}: {error}"
+            ) from error
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        logger.info("Output already exists: [cyan]%s", output_path)
-        if not force and not Confirm.ask(
-            f"[bold yellow]Overwrite[/] [yellow]{output_path}[/]?",
-            console=console,
-            default=True,
-        ):
-            console.print("[yellow]Skipped; the existing file was kept.[/]")
-            return None
-        if force:
-            logger.warning("Replacing existing output because --force was set.")
+    if output_path.exists() and not force and not confirm_overwrite(output_path):
+        return None
     try:
         shutil.move(str(converted_path), str(output_path))
     except PermissionError as error:
@@ -430,8 +461,9 @@ def process_track(
             f"Cannot replace {output_path}; close any app using it and retry."
         ) from error
     logger.info(
-        "Download complete: "
-        f"[cyan bold][link='{Path(output_path)}']{output_path}[/]"
+        "Downloaded: "
+        f"[cyan bold][link={Path(output_path).resolve().as_uri()}]"
+        f"{output_path.name}[/]"
     )
     return output_path
 
@@ -441,11 +473,12 @@ def process_downloaded_tracks(
     failures: list[str],
     track_count: int,
     is_playlist: bool,
-    listing: Mapping[Any, Any],
     output_root: Path,
     output: Path | None,
     audio_format: AudioFormat,
     mcover: bool,
+    thumbnail_size: int | None,
+    template_folder: str,
     force: bool,
     ffmpeg: str,
 ) -> None:
@@ -464,7 +497,9 @@ def process_downloaded_tracks(
     ] = []
     for downloaded, entry in downloaded_tracks:
         try:
-            songinfo = fetch_track_metadata(downloaded.track_url)
+            songinfo = fetch_track_metadata(
+                downloaded.track_url, thumbnail_size=thumbnail_size
+            )
             prepared_tracks.append((downloaded, entry, songinfo))
         except (
             DownloadError,
@@ -480,24 +515,6 @@ def process_downloaded_tracks(
             failures.append(failure)
             logger.error("Track metadata failed: %s", failure)
 
-    if is_playlist and prepared_tracks:
-        first_songinfo = prepared_tracks[0][2]
-        folder_title = (
-            listing.get("title")
-            or first_songinfo.get("album")
-            or first_songinfo.get("title")
-            or "playlist"
-        )
-        folder_title = str(folder_title).strip()
-        album_prefix = "Album - "
-        if folder_title.casefold().startswith(album_prefix.casefold()):
-            folder_title = folder_title[len(album_prefix) :].strip()
-        folder_name = sanitize_filename(folder_title).strip() or "playlist"
-        output_dir = output_root / folder_name
-        output_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        output_dir = output_root
-
     completed = 0
     skipped = 0
     for downloaded, entry, songinfo in prepared_tracks:
@@ -508,6 +525,14 @@ def process_downloaded_tracks(
             entry.get("title") or downloaded.info.get("title") or "audio",
         )
         try:
+            output_dir = (
+                output_root
+                if output is not None
+                and has_audio_extension(output)
+                and not is_playlist
+                else folder_for_track(template_folder, songinfo, output_root)
+            )
+            output_dir.mkdir(parents=True, exist_ok=True)
             result = process_track(
                 downloaded=downloaded,
                 track_entry=entry,
@@ -551,8 +576,9 @@ def process_downloaded_tracks(
 def downloader(
     url: str,
     audio_format: AudioFormat,
-    quality: SourceQuality,
     mcover: bool,
+    thumbnail_size: int | None,
+    template_folder: str,
     source_format: str | None,
     output: Path | None,
     force: bool,
@@ -572,19 +598,8 @@ def downloader(
         parsed_url.path.rstrip("/") == "/playlist"
         and bool(parse_qs(parsed_url.query).get("list"))
     )
-    if (
-        not mcover
-        and source_format is None
-        and quality
-        in {
-            SourceQuality.audio_high,
-            SourceQuality.audio_medium,
-            SourceQuality.audio_low,
-        }
-    ):
-        raise typer.BadParameter(
-            "Video-frame covers require a video_* quality; use --mcover for audio-only sources."
-        )
+    if thumbnail_size is not None and thumbnail_size < 1:
+        raise typer.BadParameter("--cover-quality must be a positive pixel size.")
     if cookies is not None and not cookies.is_file():
         raise typer.BadParameter(f"Cookie file does not exist: {cookies}")
 
@@ -690,29 +705,36 @@ def downloader(
                         return
 
                     filename = str(filename)
+                    filename_key = filename
                     downloaded = data.get("downloaded_bytes", 0)
                     total = data.get("total_bytes") or data.get("total_bytes_estimate")
                     if status == "finished" and not total:
                         total = downloaded
-                    task_id = tasks.get(filename)
+                    task_id = tasks.get(filename_key)
                     if task_id is None:
-                        task_id = progress.add_task(Path(filename).name, total=total)
-                        tasks[filename] = task_id
+                        filename = Path(filename).name
+                        task_id = progress.add_task(filename, total=total)
+                        tasks[filename_key] = task_id
                     progress.update(task_id, total=total, completed=downloaded)
 
                 ydl_options = {
                     **base_options,
                     "format": source_format
                     or (
-                        AUDIO_ONLY_SOURCE_FORMATS[quality]
+                        AUDIO_ONLY_SOURCE_FORMAT
                         if mcover
-                        else SOURCE_FORMATS[quality]
+                        else VIDEO_FRAME_SOURCE_FORMAT
                     ),
                     "postprocessors": [{"key": "FFmpegMetadata"}],
                     "progress_hooks": [update_progress],
                     "noplaylist": True,
                 }
-                logger.info("Downloading source audio for %d track(s).", len(track_entries))
+                source_label = "source audio" if mcover else "video and audio"
+                logger.info(
+                    "Downloading %s for %d track(s).",
+                    source_label,
+                    len(track_entries),
+                )
                 for track_index, entry, video_id in track_entries:
                     track_url = f"https://music.youtube.com/watch?v={video_id}"
                     try:
@@ -740,11 +762,12 @@ def downloader(
                 failures=failures,
                 track_count=len(track_entries),
                 is_playlist=is_playlist,
-                listing=listing,
                 output_root=output_root,
                 output=output,
                 audio_format=audio_format,
                 mcover=mcover,
+                thumbnail_size=thumbnail_size,
+                template_folder=template_folder,
                 force=force,
                 ffmpeg=ffmpeg,
             )
@@ -762,26 +785,53 @@ def downloader(
 
 @app.command()
 def vytmdl(
+    ctx: typer.Context,
     url: str = typer.Argument(..., help="YT Music URL Link."),
-    audio_format: Annotated[
-        AudioFormat, typer.Option("--format", "-F", help="Output audio format.")
-    ] = AudioFormat.m4a,
-    quality: Annotated[
-        SourceQuality,
+    config_path: Annotated[
+        Path,
         typer.Option(
-            "--quality",
-            "-Q",
+            "--config",
+            help="Path to the JSON config file.",
+            show_default=False,
+        ),
+    ] = CONFIG_PATH,
+    no_config_file: bool = typer.Option(
+        False,
+        "--no-config",
+        help="Do not read settings from the config file.",
+    ),
+    audio_format: Annotated[
+        AudioFormat,
+        typer.Option(
+            "--format",
+            "-F",
+            metavar="<mp3|m4a>",
+            help="Output audio format.",
+        ),
+    ] = AudioFormat.m4a,
+    template_folder: Annotated[
+        str | None,
+        typer.Option(
+            "--template-folder",
+            help="Folder template for tracks, e.g. '{artist_name}/{album_name}'.",
+        ),
+    ] = None,
+    cover_quality: Annotated[
+        ThumbnailSize,
+        typer.Option(
+            "--cover-quality",
+            metavar="<int>",
             help=(
-                "Source quality preset. Video+audio sources are only downloaded "
-                "for video-frame covers; thumbnail covers use audio-only."
+                "Thumbnail size in pixels. Supported sizes: "
+                f"{', '.join(map(str, THUMBNAIL_SIZES))}."
             ),
         ),
-    ] = SourceQuality.video_high,
+    ] = DEFAULT_COVER_QUALITY,
     video_frame: bool = typer.Option(
         False,
-        "--video-frame",
+        "--iframe",
         "-vf",
-        help="Extract cover art from the video frame instead of using the YouTube Music thumbnail.",
+        help="Extract cover art from a video frame instead of using the YouTube Music thumbnail.",
     ),
     source_format: str | None = typer.Option(
         None,
@@ -815,11 +865,43 @@ def vytmdl(
     """
     CLI to download YTM audio using yt-dlp. and embed with cover, metadata. like a good audio file.
     """
+    try:
+        config = load_config(config_path, no_config_file)
+    except RuntimeError as error:
+        raise typer.BadParameter(str(error), param_hint="--config-path") from error
+    configured_template = config.get("template_folder", DEFAULT_FOLDER_TEMPLATE)
+    configured_quality = config.get("cover_quality", DEFAULT_COVER_QUALITY)
+    if not isinstance(configured_template, str):
+        raise typer.BadParameter("Config value 'template_folder' must be a string.")
+    if (
+        isinstance(configured_quality, bool)
+        or not isinstance(configured_quality, int)
+        or configured_quality not in THUMBNAIL_SIZES
+    ):
+        raise typer.BadParameter(
+            "Config value 'cover_quality' must be one of "
+            f"{', '.join(map(str, THUMBNAIL_SIZES))}."
+        )
+    resolved_template = (
+        template_folder if template_folder is not None else configured_template
+    )
+    try:
+        folder_for_track(resolved_template, {}, Path("."))
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--template-folder") from error
+
+    quality_source = ctx.get_parameter_source("cover_quality")
     downloader(
         url=url,
         audio_format=audio_format,
-        quality=quality,
         mcover=not video_frame,
+        thumbnail_size=(
+            cover_quality
+            if quality_source is not None
+            and quality_source.name == ParameterSource.COMMANDLINE.name
+            else configured_quality
+        ),
+        template_folder=resolved_template,
         source_format=source_format,
         output=output,
         force=force,
