@@ -1,21 +1,23 @@
 # TRY ytmusicapi for metadata
 
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 from ytmusicapi import YTMusic
 
 yt = YTMusic()
 
+THUMBNAIL_SIZES = (60, 120, 180, 226, 302, 544)
+ThumbnailSize = Literal[60, 120, 180, 226, 302, 544]
+
 
 def _artist_names(artists: list[dict]) -> str:
-    return ", ".join(
-        artist["name"]
-        for artist in artists
-        if artist.get("name")
-    )
+    return ", ".join(artist["name"] for artist in artists if artist.get("name"))
 
 
-def _best_thumbnail_url(thumbnails: list[dict]) -> str | None:
+def _best_thumbnail_url(
+    thumbnails: list[dict], max_size: int | None = None
+) -> str | None:
     thumbnails = thumbnails or []
     candidates = [
         (index, thumbnail)
@@ -25,17 +27,45 @@ def _best_thumbnail_url(thumbnails: list[dict]) -> str | None:
     if not candidates:
         return None
 
+    def dimensions(item: tuple[int, dict]) -> tuple[int, int, int]:
+        index, thumbnail = item
+        try:
+            width = int(thumbnail.get("width") or 0)
+            height = int(thumbnail.get("height") or 0)
+        except (TypeError, ValueError):
+            width = height = 0
+        return width, height, index
+
+    sized_candidates = [item for item in candidates if min(dimensions(item)[:2]) > 0]
+    if sized_candidates:
+        candidates = sized_candidates
+
+    if max_size is not None and sized_candidates:
+        within_limit = [
+            item for item in candidates if max(dimensions(item)[:2]) <= max_size
+        ]
+        candidates = within_limit or [
+            min(
+                candidates,
+                key=lambda item: (
+                    max(dimensions(item)[:2]),
+                    dimensions(item)[0] * dimensions(item)[1],
+                    item[0],
+                ),
+            )
+        ]
+
     _, thumbnail = max(
         candidates,
         key=lambda item: (
-            int(item[1].get("width") or 0) * int(item[1].get("height") or 0),
-            item[0],
+            dimensions(item)[0] * dimensions(item)[1],
+            dimensions(item)[2],
         ),
     )
     return thumbnail["url"]
 
 
-def fetch_track_metadata(url: str) -> dict:
+def fetch_track_metadata(url: str, thumbnail_size: int | None = None) -> dict:
     video_ids = parse_qs(urlparse(url).query).get("v")
     if not video_ids or not video_ids[0]:
         raise ValueError("YouTube Music URL is missing a video ID.")
@@ -66,7 +96,10 @@ def fetch_track_metadata(url: str) -> dict:
             if artist.get("id")
             else None
         ),
-        "track_thumbbest": _best_thumbnail_url(track.get("thumbnail", [])),
+        "track_thumbbest": _best_thumbnail_url(
+            track.get("thumbnail", []), max_size=thumbnail_size
+        ),
+        "thumbnails_urls": track.get("thumbnail", []),
     }
 
     album_info = track.get("album")
@@ -89,9 +122,7 @@ def fetch_track_metadata(url: str) -> dict:
         {
             "album": album.get("title"),
             "album_artist": (
-                _artist_names(album["artists"])
-                if album.get("artists")
-                else None
+                _artist_names(album["artists"]) if album.get("artists") else None
             ),
             "track_total": album.get("trackCount"),
             "album_id": album_id,
